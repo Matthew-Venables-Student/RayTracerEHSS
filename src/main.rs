@@ -99,46 +99,6 @@ impl Molecule {
         }
     }
 
-    /// Apply a rotation quaternion, writing straight into a
-    /// Structure-of-Arrays layout instead of building an intermediate
-    /// Vec<Atom>. This is the form the hot intersection loop consumes.
-    /// Shared by both the random (Monte Carlo) and quasi-random
-    /// (low-discrepancy) orientation-generation paths below.
-    fn rotate_to_soa(&self, qw: f64, qx: f64, qy: f64, qz: f64) -> MoleculeSoA {
-        let mut soa = MoleculeSoA::with_capacity(self.atoms.len());
-        for a in &self.atoms {
-            let p = rotate_by_quat(a.pos, qw, qx, qy, qz);
-            soa.push(p, a.radius);
-        }
-        soa
-    }
-
-    /// Random rotation via Shoemake's uniform-random-quaternion method,
-    /// drawing three independent U(0,1) samples from `rng`.
-    fn random_rotated_soa<R: Rng>(&self, rng: &mut R) -> MoleculeSoA {
-        let u1: f64 = rng.gen();
-        let u2: f64 = rng.gen::<f64>() * 2.0 * PI;
-        let u3: f64 = rng.gen::<f64>() * 2.0 * PI;
-        let (qw, qx, qy, qz) = quaternion_from_uniforms(u1, u2, u3);
-        self.rotate_to_soa(qw, qx, qy, qz)
-    }
-
-    /// Deterministic, quasi-random rotation: same Shoemake construction
-    /// as `random_rotated_soa`, but the three U(0,1) inputs come from a
-    /// Halton low-discrepancy sequence (bases 2, 3, 5) indexed by the
-    /// orientation number instead of a pseudorandom generator. The
-    /// n-th orientation is always exactly the same rotation, run to
-    /// run and machine to machine - no RNG, no seed, nothing random at
-    /// all - while still filling SO(3) evenly as n_orientations grows.
-    fn quasi_rotated_soa(&self, orientation_index: u64) -> MoleculeSoA {
-        let n = orientation_index + 1; // Halton index 0 maps to (0,0,0); start at 1
-        let u1 = halton(n, 2);
-        let u2 = halton(n, 3) * 2.0 * PI;
-        let u3 = halton(n, 5) * 2.0 * PI;
-        let (qw, qx, qy, qz) = quaternion_from_uniforms(u1, u2, u3);
-        self.rotate_to_soa(qw, qx, qy, qz)
-    }
-
     /// Convert directly to SoA with no rotation applied. Used by tests
     /// and by anything that wants the un-rotated intersection layout.
     #[allow(dead_code)]
@@ -227,163 +187,212 @@ impl MoleculeSoA {
 }
 
 // ---------------------------------------------------------------
-// Simple BVH (axis-aligned bounding box) for atom positions in
-// the SoA layout. Built per-orientation and used to cull many
-// sphere tests for large molecules.
+// Flat BVH (axis-aligned bounding boxes) over the atoms of one
+// orientation. Built per-orientation and used to cull most sphere
+// tests for large molecules.
+//
+// Nodes live in one contiguous Vec (depth-first order: a node's left
+// child is always the next node, the right child index is stored),
+// and building the tree permutes the SoA molecule so every leaf covers
+// a contiguous run of atoms. All buffers are owned by the Bvh and
+// reused across orientations, so a rebuild does no heap allocation
+// once warmed up.
 // ---------------------------------------------------------------
-#[derive(Debug)]
-enum BVH {
-    Leaf { bbox_min: Vec3, bbox_max: Vec3, indices: Vec<usize> },
-    Node { bbox_min: Vec3, bbox_max: Vec3, left: Box<BVH>, right: Box<BVH> },
+const BVH_LEAF_SIZE: usize = 4;
+const BVH_STACK_SIZE: usize = 64; // median split => depth <= log2(n_atoms), far below this
+
+#[derive(Clone, Copy, Debug)]
+struct BvhNode {
+    bbox_min: [f64; 3],
+    bbox_max: [f64; 3],
+    /// leaf: index of first atom; inner node: index of right child
+    start: u32,
+    /// leaf: number of atoms (> 0); inner node: 0
+    count: u32,
 }
 
-fn bbox_union(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3) -> (Vec3, Vec3) {
-    let min = Vec3::new(a_min.x.min(b_min.x), a_min.y.min(b_min.y), a_min.z.min(b_min.z));
-    let max = Vec3::new(a_max.x.max(b_max.x), a_max.y.max(b_max.y), a_max.z.max(b_max.z));
-    (min, max)
+struct Bvh {
+    nodes: Vec<BvhNode>,
+    perm: Vec<u32>,
+    scratch: MoleculeSoA,
 }
 
-fn compute_bbox_for_indices(soa: &MoleculeSoA, indices: &[usize]) -> (Vec3, Vec3) {
-    let mut min = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-    let mut max = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for &i in indices {
-        let x = soa.x[i];
-        let y = soa.y[i];
-        let z = soa.z[i];
+impl Bvh {
+    fn new() -> Self {
+        Bvh { nodes: Vec::new(), perm: Vec::new(), scratch: MoleculeSoA::with_capacity(0) }
+    }
+
+    /// Build the tree for `soa`, reordering its atoms into leaf order.
+    fn build(&mut self, soa: &mut MoleculeSoA) {
+        let n = soa.len();
+        self.nodes.clear();
+        self.perm.clear();
+        self.perm.extend(0..n as u32);
+        if n == 0 {
+            self.nodes.push(BvhNode { bbox_min: [0.0; 3], bbox_max: [0.0; 3], start: 0, count: 0 });
+            return;
+        }
+        build_bvh_recursive(soa, &mut self.perm, 0, &mut self.nodes);
+
+        self.scratch.clear();
+        for &p in &self.perm {
+            let p = p as usize;
+            self.scratch.x.push(soa.x[p]);
+            self.scratch.y.push(soa.y[p]);
+            self.scratch.z.push(soa.z[p]);
+            self.scratch.r.push(soa.r[p]);
+            self.scratch.r2.push(soa.r2[p]);
+        }
+        std::mem::swap(soa, &mut self.scratch);
+    }
+}
+
+fn build_bvh_recursive(soa: &MoleculeSoA, perm: &mut [u32], offset: usize, nodes: &mut Vec<BvhNode>) -> usize {
+    let mut bbox_min = [f64::INFINITY; 3];
+    let mut bbox_max = [f64::NEG_INFINITY; 3];
+    for &i in perm.iter() {
+        let i = i as usize;
         let r = soa.r[i];
-        min.x = min.x.min(x - r);
-        min.y = min.y.min(y - r);
-        min.z = min.z.min(z - r);
-        max.x = max.x.max(x + r);
-        max.y = max.y.max(y + r);
-        max.z = max.z.max(z + r);
-    }
-    (min, max)
-}
-
-fn build_bvh_recursive(soa: &MoleculeSoA, indices: &mut [usize], leaf_size: usize) -> BVH {
-    let (bbox_min, bbox_max) = compute_bbox_for_indices(soa, indices);
-    if indices.len() <= leaf_size {
-        return BVH::Leaf { bbox_min, bbox_max, indices: indices.to_vec() };
-    }
-
-    // choose split axis by largest extent
-    let ext_x = bbox_max.x - bbox_min.x;
-    let ext_y = bbox_max.y - bbox_min.y;
-    let ext_z = bbox_max.z - bbox_min.z;
-    let axis = if ext_x >= ext_y && ext_x >= ext_z { 0 } else if ext_y >= ext_z { 1 } else { 2 };
-
-    // sort indices by centroid along axis
-    indices.sort_by(|&a, &b| {
-        let ca = match axis {
-            0 => soa.x[a],
-            1 => soa.y[a],
-            _ => soa.z[a],
-        };
-        let cb = match axis {
-            0 => soa.x[b],
-            1 => soa.y[b],
-            _ => soa.z[b],
-        };
-        ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let mid = indices.len() / 2;
-    let (left_idx, right_idx) = indices.split_at_mut(mid);
-    let left = build_bvh_recursive(soa, left_idx, leaf_size);
-    let right = build_bvh_recursive(soa, right_idx, leaf_size);
-    let (lmin, lmax) = match &left {
-        BVH::Leaf{bbox_min, bbox_max, ..} | BVH::Node{bbox_min, bbox_max, ..} => (*bbox_min, *bbox_max),
-    };
-    let (rmin, rmax) = match &right {
-        BVH::Leaf{bbox_min, bbox_max, ..} | BVH::Node{bbox_min, bbox_max, ..} => (*bbox_min, *bbox_max),
-    };
-    let (nmin, nmax) = bbox_union(lmin, lmax, rmin, rmax);
-
-    BVH::Node { bbox_min: nmin, bbox_max: nmax, left: Box::new(left), right: Box::new(right) }
-}
-
-fn build_bvh(soa: &MoleculeSoA) -> BVH {
-    let n = soa.len();
-    let mut indices: Vec<usize> = (0..n).collect();
-    if n == 0 {
-        // empty leaf
-        return BVH::Leaf { bbox_min: Vec3::zero(), bbox_max: Vec3::zero(), indices: Vec::new() };
-    }
-    build_bvh_recursive(soa, &mut indices, 8)
-}
-
-fn ray_aabb_hit(origin: Vec3, dir: Vec3, invdir: Vec3, bbox_min: Vec3, bbox_max: Vec3, t_max: f64) -> bool {
-    // slab method
-    let mut t0 = (bbox_min.x - origin.x) * invdir.x;
-    let mut t1 = (bbox_max.x - origin.x) * invdir.x;
-    if invdir.x < 0.0 { std::mem::swap(&mut t0, &mut t1); }
-    let mut tmin = t0.max(0.0);
-    let mut tmax = t1.min(t_max);
-
-    let mut ty0 = (bbox_min.y - origin.y) * invdir.y;
-    let mut ty1 = (bbox_max.y - origin.y) * invdir.y;
-    if invdir.y < 0.0 { std::mem::swap(&mut ty0, &mut ty1); }
-    tmin = tmin.max(ty0);
-    tmax = tmax.min(ty1);
-    if tmax < tmin { return false; }
-
-    let mut tz0 = (bbox_min.z - origin.z) * invdir.z;
-    let mut tz1 = (bbox_max.z - origin.z) * invdir.z;
-    if invdir.z < 0.0 { std::mem::swap(&mut tz0, &mut tz1); }
-    tmin = tmin.max(tz0);
-    tmax = tmax.min(tz1);
-    tmax >= tmin
-}
-
-fn nearest_hit_bvh(origin: Vec3, dir: Vec3, mol: &MoleculeSoA, bvh: &BVH, eps: f64) -> Option<(f64, usize, f64)> {
-    let invdir = Vec3::new(1.0/dir.x, 1.0/dir.y, 1.0/dir.z);
-    let mut best_t = f64::INFINITY;
-    let mut best_i = usize::MAX;
-    let mut best_disc = 0.0_f64;
-
-    // stack-based traversal
-    let mut stack: Vec<&BVH> = Vec::with_capacity(64);
-    stack.push(bvh);
-    while let Some(node) = stack.pop() {
-        match node {
-            BVH::Leaf { bbox_min, bbox_max, indices } => {
-                if !ray_aabb_hit(origin, dir, invdir, *bbox_min, *bbox_max, best_t) {
-                    continue;
-                }
-                for &i in indices {
-                    let ocx = origin.x - mol.x[i];
-                    let ocy = origin.y - mol.y[i];
-                    let ocz = origin.z - mol.z[i];
-
-                    let b = ocx * dir.x + ocy * dir.y + ocz * dir.z;
-                    let c = ocx * ocx + ocy * ocy + ocz * ocz - mol.r2[i];
-                    let disc = b * b - c;
-                    if disc < 0.0 { continue; }
-                    let sq = disc.sqrt();
-                    let t1 = -b - sq;
-                    let t2 = -b + sq;
-                    let mut candidate = f64::INFINITY;
-                    if t1 > eps { candidate = t1; } else if t2 > eps { candidate = t2; }
-                    if candidate < best_t {
-                        best_t = candidate;
-                        best_i = i;
-                        best_disc = disc;
-                    }
-                }
-            }
-            BVH::Node { bbox_min, bbox_max, left, right } => {
-                if !ray_aabb_hit(origin, dir, invdir, *bbox_min, *bbox_max, best_t) {
-                    continue;
-                }
-                // push children; order doesn't matter much
-                stack.push(left);
-                stack.push(right);
-            }
+        let p = [soa.x[i], soa.y[i], soa.z[i]];
+        for k in 0..3 {
+            bbox_min[k] = bbox_min[k].min(p[k] - r);
+            bbox_max[k] = bbox_max[k].max(p[k] + r);
         }
     }
 
-    if best_i == usize::MAX { None } else { Some((best_t, best_i, best_disc)) }
+    let idx = nodes.len();
+    nodes.push(BvhNode { bbox_min, bbox_max, start: offset as u32, count: perm.len() as u32 });
+    if perm.len() <= BVH_LEAF_SIZE {
+        return idx;
+    }
+
+    // split at the median along the axis of largest extent
+    let ext = [bbox_max[0] - bbox_min[0], bbox_max[1] - bbox_min[1], bbox_max[2] - bbox_min[2]];
+    let key: &[f64] = if ext[0] >= ext[1] && ext[0] >= ext[2] {
+        &soa.x
+    } else if ext[1] >= ext[2] {
+        &soa.y
+    } else {
+        &soa.z
+    };
+    let mid = perm.len() / 2;
+    perm.select_nth_unstable_by(mid, |&a, &b| key[a as usize].total_cmp(&key[b as usize]));
+
+    let (left, right) = perm.split_at_mut(mid);
+    build_bvh_recursive(soa, left, offset, nodes); // always lands at idx + 1
+    let right_idx = build_bvh_recursive(soa, right, offset + mid, nodes);
+    nodes[idx].start = right_idx as u32;
+    nodes[idx].count = 0;
+    idx
+}
+
+/// Slab test. Returns the entry distance if the ray hits the box
+/// within [0, t_max], otherwise infinity.
+#[inline(always)]
+fn ray_aabb_entry(origin: &[f64; 3], invdir: &[f64; 3], node: &BvhNode, t_max: f64) -> f64 {
+    let mut tmin = 0.0_f64;
+    let mut tmax = t_max;
+    for k in 0..3 {
+        let t0 = (node.bbox_min[k] - origin[k]) * invdir[k];
+        let t1 = (node.bbox_max[k] - origin[k]) * invdir[k];
+        tmin = tmin.max(t0.min(t1));
+        tmax = tmax.min(t0.max(t1));
+    }
+    if tmax >= tmin { tmin } else { f64::INFINITY }
+}
+
+/// Branch-free ray-sphere test over atoms `lo..hi`, updating the running
+/// nearest hit (t, index, discriminant).
+#[inline(always)]
+fn hit_atom_range(
+    origin: Vec3,
+    dir: Vec3,
+    mol: &MoleculeSoA,
+    lo: usize,
+    hi: usize,
+    eps: f64,
+    best: &mut (f64, usize, f64),
+) {
+    let (ox, oy, oz) = (origin.x, origin.y, origin.z);
+    let (dx, dy, dz) = (dir.x, dir.y, dir.z);
+    let (xs, ys, zs, r2s) = (&mol.x[lo..hi], &mol.y[lo..hi], &mol.z[lo..hi], &mol.r2[lo..hi]);
+    for j in 0..xs.len() {
+        let ocx = ox - xs[j];
+        let ocy = oy - ys[j];
+        let ocz = oz - zs[j];
+
+        let b = ocx * dx + ocy * dy + ocz * dz;
+        let c = ocx * ocx + ocy * ocy + ocz * ocz - r2s[j];
+        let disc = b * b - c;
+
+        // Branch-free candidate t: if disc < 0 (miss), sqrt(disc.max(0))
+        // is 0 and we rely on the eps/INFINITY selects below to discard
+        // it rather than branching on `disc < 0.0` directly.
+        let sq = disc.max(0.0).sqrt();
+        let hit = disc >= 0.0;
+
+        let t1 = -b - sq;
+        let t2 = -b + sq;
+        let candidate = if hit & (t1 > eps) {
+            t1
+        } else if hit & (t2 > eps) {
+            t2
+        } else {
+            f64::INFINITY
+        };
+
+        if candidate < best.0 {
+            *best = (candidate, lo + j, disc);
+        }
+    }
+}
+
+fn nearest_hit_bvh(origin: Vec3, dir: Vec3, mol: &MoleculeSoA, bvh: &Bvh, eps: f64) -> Option<(f64, usize, f64)> {
+    let o = [origin.x, origin.y, origin.z];
+    let invdir = [1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z];
+    let nodes = &bvh.nodes[..];
+    let mut best = (f64::INFINITY, usize::MAX, 0.0_f64);
+
+    let t_root = ray_aabb_entry(&o, &invdir, &nodes[0], f64::INFINITY);
+    if t_root == f64::INFINITY {
+        return None;
+    }
+
+    // Stack-based, near-child-first traversal: descending into the
+    // closer child first finds the nearest hit early, so best.0 shrinks
+    // quickly and prunes the farther subtrees.
+    let mut stack = [(0u32, 0.0_f64); BVH_STACK_SIZE];
+    let mut sp = 1usize;
+    stack[0] = (0, t_root);
+    while sp > 0 {
+        sp -= 1;
+        let (mut ni, t_entry) = stack[sp];
+        if t_entry > best.0 {
+            continue;
+        }
+        loop {
+            let node = &nodes[ni as usize];
+            if node.count > 0 {
+                let lo = node.start as usize;
+                hit_atom_range(origin, dir, mol, lo, lo + node.count as usize, eps, &mut best);
+                break;
+            }
+            let (l, r) = (ni + 1, node.start);
+            let tl = ray_aabb_entry(&o, &invdir, &nodes[l as usize], best.0);
+            let tr = ray_aabb_entry(&o, &invdir, &nodes[r as usize], best.0);
+            let (near, t_near, far, t_far) = if tl <= tr { (l, tl, r, tr) } else { (r, tr, l, tl) };
+            if t_near == f64::INFINITY {
+                break;
+            }
+            if t_far != f64::INFINITY {
+                stack[sp] = (far, t_far);
+                sp += 1;
+            }
+            ni = near;
+        }
+    }
+
+    if best.1 == usize::MAX { None } else { Some(best) }
 }
 
 impl Molecule {
@@ -401,14 +410,13 @@ impl Molecule {
         }
     }
 
-    fn random_rotated_soa_into<R: Rng>(&self, rng: &mut R, soa: &mut MoleculeSoA) {
-        let u1: f64 = rng.gen();
-        let u2: f64 = rng.gen::<f64>() * 2.0 * PI;
-        let u3: f64 = rng.gen::<f64>() * 2.0 * PI;
-        let (qw, qx, qy, qz) = quaternion_from_uniforms(u1, u2, u3);
-        self.rotate_to_soa_into(qw, qx, qy, qz, soa);
-    }
-
+    /// Deterministic, quasi-random rotation via Shoemake's
+    /// uniform-random-quaternion construction, with the three U(0,1)
+    /// inputs taken from a Halton low-discrepancy sequence (bases 2, 3, 5)
+    /// indexed by the orientation number instead of a pseudorandom
+    /// generator. The n-th orientation is always exactly the same
+    /// rotation, run to run and machine to machine, while still filling
+    /// SO(3) evenly as n_orientations grows.
     fn quasi_rotated_soa_into(&self, orientation_index: u64, soa: &mut MoleculeSoA) {
         let n = orientation_index + 1;
         let u1 = halton(n, 2);
@@ -514,53 +522,9 @@ fn ray_sphere_hit(origin: Vec3, dir: Vec3, center: Vec3, radius: f64, eps: f64) 
 /// (packed-compare + blend).
 #[inline]
 fn nearest_hit(origin: Vec3, dir: Vec3, mol: &MoleculeSoA, eps: f64) -> Option<(f64, usize, f64)> {
-    let (ox, oy, oz) = (origin.x, origin.y, origin.z);
-    let (dx, dy, dz) = (dir.x, dir.y, dir.z);
-    let mut best_t = f64::INFINITY;
-    let mut best_i = usize::MAX;
-    let mut best_disc = 0.0_f64;
-
-    let n = mol.len();
-    for i in 0..n {
-        let ocx = ox - mol.x[i];
-        let ocy = oy - mol.y[i];
-        let ocz = oz - mol.z[i];
-
-        let b = ocx * dx + ocy * dy + ocz * dz;
-        let c = ocx * ocx + ocy * ocy + ocz * ocz - mol.r2[i];
-        let disc = b * b - c;
-
-        // Branch-free candidate t: if disc < 0 (miss), sqrt(disc.max(0))
-        // is 0 and we rely on the eps/INFINITY selects below to discard
-        // it rather than branching on `disc < 0.0` directly.
-        let sq = disc.max(0.0).sqrt();
-        let hit = disc >= 0.0;
-
-        let t1 = -b - sq;
-        let t2 = -b + sq;
-        let t1_valid = hit & (t1 > eps);
-        let t2_valid = hit & (t2 > eps);
-
-        let candidate = if t1_valid {
-            t1
-        } else if t2_valid {
-            t2
-        } else {
-            f64::INFINITY
-        };
-
-        if candidate < best_t {
-            best_t = candidate;
-            best_i = i;
-            best_disc = disc;
-        }
-    }
-
-    if best_i == usize::MAX {
-        None
-    } else {
-        Some((best_t, best_i, best_disc))
-    }
+    let mut best = (f64::INFINITY, usize::MAX, 0.0_f64);
+    hit_atom_range(origin, dir, mol, 0, mol.len(), eps, &mut best);
+    if best.1 == usize::MAX { None } else { Some(best) }
 }
 
 // ---------------------------------------------------------------
@@ -572,14 +536,18 @@ struct TraceParams {
     max_bounces: usize,
 }
 
-fn trace_trajectory(mol: &MoleculeSoA, b: f64, start_z: f64, params: &TraceParams, eps: f64, bvh: Option<&BVH>) -> f64 {
+fn trace_trajectory(mol: &MoleculeSoA, b: f64, start_z: f64, params: &TraceParams, eps: f64, bvh: Option<&Bvh>) -> f64 {
     let dir0 = Vec3::new(0.0, 0.0, -1.0);
     let mut origin = Vec3::new(b, 0.0, start_z);
     let mut dir = dir0;
     let mut bounce = 0usize;
-    // recent hit history for cycle detection (small ring buffer)
-    let mut recent_hits: Vec<usize> = Vec::with_capacity(32);
-    
+    // recent hit history for cycle detection: fixed ring buffer of the
+    // last RECENT hits (no heap allocation per trajectory)
+    const RECENT: usize = 32;
+    let mut recent_hits = [0usize; RECENT];
+    let mut n_hits = 0usize; // total hits pushed; ring slot = n % RECENT
+    let grazing_disc_tol = (eps * 100.0).powi(2); // length^2 threshold
+
     for _ in 0..params.max_bounces {
         let hit = match bvh {
             Some(tree) => nearest_hit_bvh(origin, dir, mol, tree, eps),
@@ -589,18 +557,18 @@ fn trace_trajectory(mol: &MoleculeSoA, b: f64, start_z: f64, params: &TraceParam
             None => break, // escaped to infinity
             Some((t, idx, disc)) => {
                 // cycle detection: push recent hit and evict oldest when full
-                recent_hits.push(idx);
-                if recent_hits.len() > 32 { recent_hits.remove(0); }
+                recent_hits[n_hits % RECENT] = idx;
+                n_hits += 1;
                 // if the same atom appears many times recently, assume stuck
-                let repeats = recent_hits.iter().filter(|&&x| x == idx).count();
+                let repeats = recent_hits[..n_hits.min(RECENT)].iter().filter(|&&x| x == idx).count();
                 if repeats >= 5 {
                     // stuck: bail out to avoid infinite bouncing
                     break;
                 }
                 // detect simple two-atom alternation A,B,A,B pattern
-                if recent_hits.len() >= 4 {
-                    let len = recent_hits.len();
-                    if recent_hits[len-1] == recent_hits[len-3] && recent_hits[len-2] == recent_hits[len-4] && recent_hits[len-1] != recent_hits[len-2] {
+                if n_hits >= 4 {
+                    let last = |k: usize| recent_hits[(n_hits - k) % RECENT];
+                    if last(1) == last(3) && last(2) == last(4) && last(1) != last(2) {
                         // alternating A,B,A,B -> stuck, bail out
                         break;
                     }
@@ -612,9 +580,8 @@ fn trace_trajectory(mol: &MoleculeSoA, b: f64, start_z: f64, params: &TraceParam
                 // the collision is nearly tangent and produces a minimal
                 // deflection. In that case, skip the costly bounce and
                 // continue the incoming direction to avoid numeric noise.
-                let grazing_disc_tol = (eps * 100.0).powi(2); // length^2 threshold
+                let normal = hit_point.sub(atom_pos).normalize();
                 if disc.abs() <= grazing_disc_tol {
-                    let normal = hit_point.sub(atom_pos).normalize();
                     let new_dir = dir.sub(normal.scale(2.0 * dir.dot(normal))).normalize();
                     let cos_chi = dir0.dot(new_dir);
                     let grazing_deflection_thresh = 1e-6_f64; // 1 - cos_chi threshold
@@ -626,7 +593,6 @@ fn trace_trajectory(mol: &MoleculeSoA, b: f64, start_z: f64, params: &TraceParam
                     // else fall through to normal reflection handling
                 }
 
-                let normal = hit_point.sub(atom_pos).normalize();
                 // specular reflection: d' = d - 2 (d.n) n
                 let d_dot_n = dir.dot(normal);
                 let mut new_dir = dir.sub(normal.scale(2.0 * d_dot_n));
@@ -695,10 +661,10 @@ fn compute_cross_section(
         Sampling::Random => (0..n_orientations)
             .into_par_iter()
             .map_init(
-                || (rand::thread_rng(), MoleculeSoA::with_capacity(mol.atoms.len())),
+                || (rand::thread_rng(), MoleculeSoA::with_capacity(mol.atoms.len()), Bvh::new()),
                 |state, _| {
-                    // state is &mut (rng, soa)
-                    let (rng, soa) = state;
+                    // state is &mut (rng, soa, bvh), all reused across orientations
+                    let (rng, soa, bvh) = state;
                     // draw a rotation into the per-thread soa buffer
                     soa.clear();
                     let u1: f64 = rng.gen();
@@ -712,14 +678,14 @@ fn compute_cross_section(
                     let start_z = bmax + margin;
 
                     let mut sum = 0.0_f64;
-                    // build BVH for this rotated orientation once
-                    let bvh = build_bvh(soa);
+                    // build BVH for this rotated orientation once (reorders soa)
+                    bvh.build(soa);
                     // adaptive eps for this orientation
                     let local_eps = (rel_eps * bmax).max(min_eps);
                     for _ in 0..n_impact {
                         let u: f64 = rng.gen();
                         let b = bmax * u.sqrt(); // b db importance sampling
-                        let cos_chi = trace_trajectory(soa, b, start_z, &params, local_eps, Some(&bvh));
+                        let cos_chi = trace_trajectory(soa, b, start_z, &params, local_eps, Some(bvh));
                         sum += 1.0 - cos_chi;
                     }
                     let mean = sum / n_impact as f64;
@@ -730,14 +696,14 @@ fn compute_cross_section(
 
         Sampling::Quasi => (0..n_orientations)
             .into_par_iter()
-            .map_init(|| MoleculeSoA::with_capacity(mol.atoms.len()), |soa, i| {
+            .map_init(|| (MoleculeSoA::with_capacity(mol.atoms.len()), Bvh::new()), |(soa, bvh), i| {
                 mol.quasi_rotated_soa_into(i as u64, soa);
                 let bound_r = soa.bounding_radius() + projectile_radius;
                 let bmax = bound_r + margin;
                 let start_z = bmax + margin;
 
                 let mut sum = 0.0_f64;
-                let bvh = build_bvh(soa);
+                bvh.build(soa);
                 let local_eps = (rel_eps * bmax).max(min_eps);
                 for j in 0..n_impact {
                     // Flat index over the whole (orientation, impact)
@@ -750,7 +716,7 @@ fn compute_cross_section(
                     let flat = (i * n_impact + j) as u64 + 1;
                     let u = halton(flat, 7);
                     let b = bmax * u.sqrt(); // b db importance sampling
-                    let cos_chi = trace_trajectory(soa, b, start_z, &params, local_eps, Some(&bvh));
+                    let cos_chi = trace_trajectory(soa, b, start_z, &params, local_eps, Some(bvh));
                     sum += 1.0 - cos_chi;
                 }
                 let mean = sum / n_impact as f64;
@@ -874,7 +840,17 @@ fn element_from_atom_name(atom_name: &str) -> String {
     }
 }
 
-fn parse_pdb(contents: &str, projectile_radius: f64) -> Molecule {
+/// One parsed ATOM/HETATM record, before deciding whether to keep it
+/// atomistic or fold it into a coarse-grained bead.
+struct PdbAtom {
+    pos: Vec3,
+    element: String,
+    /// chain ID + residue number + insertion code + residue name
+    /// (PDB columns 18-27), uniquely identifying the residue.
+    residue: String,
+}
+
+fn read_pdb_atoms(contents: &str) -> Vec<PdbAtom> {
     let mut atoms = Vec::new();
     for line in contents.lines() {
         if line.len() < 6 {
@@ -885,7 +861,8 @@ fn parse_pdb(contents: &str, projectile_radius: f64) -> Molecule {
             continue;
         }
         // Fixed PDB columns (1-indexed in the spec -> 0-indexed slices here).
-        // 31-38: x, 39-46: y, 47-54: z, 77-78: element symbol.
+        // 18-20: residue name, 22: chain, 23-26: residue number,
+        // 27: insertion code, 31-38: x, 39-46: y, 47-54: z, 77-78: element symbol.
         let get_slice = |start: usize, end: usize| -> Option<&str> {
             if line.len() >= end {
                 Some(line[start..end].trim())
@@ -915,16 +892,101 @@ fn parse_pdb(contents: &str, projectile_radius: f64) -> Molecule {
                 element_from_atom_name(atom_name)
             });
 
-        let r = default_radius_for_element(&element) + projectile_radius;
-        atoms.push(Atom {
+        let residue = line.get(17..27).unwrap_or("").to_string();
+        atoms.push(PdbAtom {
             pos: Vec3::new(x, y, z),
-            radius: r,
+            element,
+            residue,
         });
     }
 
     if atoms.is_empty() {
         panic!("no ATOM/HETATM records with parsable coordinates found in PDB file");
     }
+    atoms
+}
+
+fn parse_pdb(contents: &str, projectile_radius: f64) -> Molecule {
+    let atoms = read_pdb_atoms(contents)
+        .into_iter()
+        .map(|a| Atom {
+            pos: a.pos,
+            radius: default_radius_for_element(&a.element) + projectile_radius,
+        })
+        .collect();
+    Molecule { atoms }
+}
+
+fn atomic_mass(sym: &str) -> f64 {
+    match sym.to_ascii_uppercase().as_str() {
+        "H" => 1.008,
+        "C" => 12.011,
+        "N" => 14.007,
+        "O" => 15.999,
+        "F" => 18.998,
+        "S" => 32.06,
+        "CL" => 35.45,
+        "P" => 30.974,
+        "NA" => 22.990,
+        "K" => 39.098,
+        "FE" => 55.845,
+        _ => 12.011,
+    }
+}
+
+/// Coarse-grained model: one hard sphere ("bead") per residue.
+///
+/// Each bead sits at the residue's centre of mass. Its radius is
+/// chosen so the bead envelops the residue's atoms: a uniform sphere
+/// of radius R has radius of gyration Rg = sqrt(3/5) R, so the atom
+/// centres occupy roughly a sphere of radius sqrt(5/3) * Rg; the atoms
+/// themselves stick out beyond that by their own (mean) hard-sphere
+/// radius. `fixed_radius`, if given, overrides this for every bead.
+/// The projectile radius is added on top, as for atoms.
+fn coarse_grain_pdb(contents: &str, projectile_radius: f64, fixed_radius: Option<f64>) -> Molecule {
+    let pdb_atoms = read_pdb_atoms(contents);
+
+    // Group consecutive records by residue (PDB files list a residue's
+    // atoms contiguously).
+    let mut groups: Vec<&[PdbAtom]> = Vec::new();
+    let mut first = 0;
+    for i in 1..=pdb_atoms.len() {
+        if i == pdb_atoms.len() || pdb_atoms[i].residue != pdb_atoms[first].residue {
+            groups.push(&pdb_atoms[first..i]);
+            first = i;
+        }
+    }
+
+    let atoms = groups
+        .iter()
+        .map(|res| {
+            let total_mass: f64 = res.iter().map(|a| atomic_mass(&a.element)).sum();
+            let com = res
+                .iter()
+                .fold(Vec3::zero(), |c, a| c.add(a.pos.scale(atomic_mass(&a.element))))
+                .scale(1.0 / total_mass);
+            let radius = fixed_radius.unwrap_or_else(|| {
+                let rg2 = res
+                    .iter()
+                    .map(|a| {
+                        let d = a.pos.sub(com);
+                        atomic_mass(&a.element) * (d.x * d.x + d.y * d.y + d.z * d.z)
+                    })
+                    .sum::<f64>()
+                    / total_mass;
+                let mean_atom_radius = res
+                    .iter()
+                    .map(|a| default_radius_for_element(&a.element))
+                    .sum::<f64>()
+                    / res.len() as f64;
+                (5.0 / 3.0 * rg2).sqrt() + mean_atom_radius
+            });
+            Atom {
+                pos: com,
+                radius: radius + projectile_radius,
+            }
+        })
+        .collect();
     Molecule { atoms }
 }
 
@@ -967,7 +1029,11 @@ fn print_usage() {
          \x20 --margin R              extra clearance beyond bounding sphere in Angstrom (default 3.0)\n\
          \x20 --sampling MODE         'quasi' (default): deterministic low-discrepancy (Halton)\n\
          \x20                         orientations/impact parameters - same result every run.\n\
-         \x20                         'random': pseudorandom Monte Carlo (the original behaviour).\n"
+         \x20                         'random': pseudorandom Monte Carlo (the original behaviour).\n\
+         \x20 --cg                    coarse-grained model: one bead per residue (PDB input only)\n\
+         \x20 --cg-radius R           fixed bead radius in Angstrom for --cg (default: derived\n\
+         \x20                         per residue from its radius of gyration)\n\
+         \x20 --ccs                   print only the cross section value (A^2), nothing else\n"
     );
 }
 
@@ -996,6 +1062,8 @@ fn get_flag_usize(args: &[String], name: &str, default: usize) -> usize {
 }
 
 fn main() {
+
+    // Arguments: skip the first one (program name) and collect the rest into a Vec<String>.
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_usage();
@@ -1017,36 +1085,56 @@ fn main() {
             Sampling::Quasi
         }
     };
+    let ccs_only_output = args.iter().any(|a| a == "--ccs");
+    let coarse_grained = args.iter().any(|a| a == "--cg");
+    let cg_radius = args
+        .iter()
+        .position(|a| a == "--cg-radius")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<f64>().ok());
 
     let input_path = args
         .iter()
         .find(|a| a.ends_with(".xyz") || a.ends_with(".pdb") || a.ends_with(".ent"));
 
+    // Load the molecule from the input file, or use the built-in methane demo if no file is given.
     let mut mol = match input_path {
         Some(path) => {
             let contents = fs::read_to_string(path)
                 .unwrap_or_else(|e| panic!("could not read {}: {}", path, e));
-            if path.ends_with(".pdb") || path.ends_with(".ent") {
+            let is_pdb = path.ends_with(".pdb") || path.ends_with(".ent");
+            if coarse_grained && !is_pdb {
+                eprintln!("--cg needs residue information, which only PDB input provides.");
+                std::process::exit(1);
+            }
+            if coarse_grained {
+                coarse_grain_pdb(&contents, projectile_radius, cg_radius)
+            } else if is_pdb {
                 parse_pdb(&contents, projectile_radius)
             } else {
                 parse_xyz(&contents, projectile_radius)
             }
         }
         None => {
-            eprintln!("No .xyz/.pdb file given - using built-in methane (CH4) demo molecule.\n");
+            if !ccs_only_output {
+                eprintln!("No .xyz/.pdb file given - using built-in methane (CH4) demo molecule.\n");
+            }
             demo_methane(projectile_radius)
         }
     };
     mol.recenter();
 
-    eprintln!(
-        "Molecule: {} atoms | projectile radius = {:.3} A | orientations = {} | impacts/orientation = {} | sampling = {:?}",
-        mol.atoms.len(),
-        projectile_radius,
-        n_orientations,
-        n_impacts,
-        sampling
-    );
+    if !ccs_only_output {
+        eprintln!(
+            "Molecule: {} {} | projectile radius = {:.3} A | orientations = {} | impacts/orientation = {} | sampling = {:?}",
+            mol.atoms.len(),
+            if coarse_grained { "CG beads" } else { "atoms" },
+            projectile_radius,
+            n_orientations,
+            n_impacts,
+            sampling
+        );
+    }
 
     let start = Instant::now();
     let result = compute_cross_section(
@@ -1058,6 +1146,11 @@ fn main() {
         sampling,
     );
     let elapsed = start.elapsed();
+
+    if ccs_only_output {
+        println!("{:.3}", result.cross_section);
+        return;
+    }
 
     println!("\n=== EHSS-style ray-traced collision cross section ===");
     match result.sampling {
@@ -1242,9 +1335,10 @@ END\n";
                 radius: 1.0,
             }],
         };
-        let soa = mol.to_soa();
+        let mut soa = mol.to_soa();
         let params = TraceParams { max_bounces: 8 };
-        let bvh = build_bvh(&soa);
+        let mut bvh = Bvh::new();
+        bvh.build(&mut soa);
         let local_eps = 1e-9_f64;
         let cos_chi = trace_trajectory(&soa, 0.99, 10.0, &params, local_eps, Some(&bvh));
         assert!(cos_chi > 0.5, "grazing hit should barely deflect");
