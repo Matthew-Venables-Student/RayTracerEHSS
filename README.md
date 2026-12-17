@@ -13,7 +13,7 @@ RayTracer can be run using the following command:
 #### Inputs
 RayTracer at the moment only accepts .pdb and .xyz files for proteins and small molecules respectively.
 
-#### --0rientations
+#### --orientations
 Orientations is the number of different orientations the input coordinates have been rotated by and averaged across. 
 Benchmark shows conversion around 1000 orientations.
 
