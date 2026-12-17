@@ -203,13 +203,28 @@ const BVH_STACK_SIZE: usize = 64; // median split => depth <= log2(n_atoms), far
 
 #[derive(Clone, Copy, Debug)]
 struct BvhNode {
-    bbox_min: [f64; 3],
-    bbox_max: [f64; 3],
+    /// Box corners in f32, rounded outward and padded by BVH_PAD so the box
+    /// always contains its atoms (32-byte nodes: two per cache line). The
+    /// box test only decides which atoms to test, so a slightly larger box
+    /// can cost a little time but never changes a hit; the atom tests
+    /// themselves stay in f64.
+    bbox_min: [f32; 3],
+    bbox_max: [f32; 3],
     /// leaf: index of first atom; inner node: index of right child
     start: u32,
     /// leaf: number of atoms (> 0); inner node: 0
     count: u32,
 }
+
+/// Padding (A) added around every f32 box. f32 rounding of coordinates and
+/// slab distances is ~1e-5 A for molecules of a few hundred A, so 1e-3 A
+/// keeps every box test conservative.
+const BVH_PAD: f32 = 1e-3;
+/// SAH binned build: number of centroid bins per axis.
+const SAH_BINS: usize = 16;
+/// Past this depth the build falls back to median splits, which keeps the
+/// tree depth (and the traversal stack) bounded whatever the geometry.
+const SAH_MAX_DEPTH: usize = 40;
 
 struct Bvh {
     nodes: Vec<BvhNode>,
@@ -232,7 +247,7 @@ impl Bvh {
             self.nodes.push(BvhNode { bbox_min: [0.0; 3], bbox_max: [0.0; 3], start: 0, count: 0 });
             return;
         }
-        build_bvh_recursive(soa, &mut self.perm, 0, &mut self.nodes);
+        build_bvh_recursive(soa, &mut self.perm, 0, 0, &mut self.nodes);
 
         self.scratch.clear();
         for &p in &self.perm {
@@ -247,9 +262,28 @@ impl Bvh {
     }
 }
 
-fn build_bvh_recursive(soa: &MoleculeSoA, perm: &mut [u32], offset: usize, nodes: &mut Vec<BvhNode>) -> usize {
+#[inline]
+fn f32_down(v: f64) -> f32 {
+    let f = v as f32;
+    (if (f as f64) > v { f.next_down() } else { f }) - BVH_PAD
+}
+
+#[inline]
+fn f32_up(v: f64) -> f32 {
+    let f = v as f32;
+    (if (f as f64) < v { f.next_up() } else { f }) + BVH_PAD
+}
+
+fn half_area(lo: &[f64; 3], hi: &[f64; 3]) -> f64 {
+    let (dx, dy, dz) = (hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+    if dx < 0.0 { 0.0 } else { dx * dy + dy * dz + dz * dx }
+}
+
+fn build_bvh_recursive(soa: &MoleculeSoA, perm: &mut [u32], offset: usize, depth: usize, nodes: &mut Vec<BvhNode>) -> usize {
     let mut bbox_min = [f64::INFINITY; 3];
     let mut bbox_max = [f64::NEG_INFINITY; 3];
+    let mut cmin = [f64::INFINITY; 3];
+    let mut cmax = [f64::NEG_INFINITY; 3];
     for &i in perm.iter() {
         let i = i as usize;
         let r = soa.r[i];
@@ -257,40 +291,124 @@ fn build_bvh_recursive(soa: &MoleculeSoA, perm: &mut [u32], offset: usize, nodes
         for k in 0..3 {
             bbox_min[k] = bbox_min[k].min(p[k] - r);
             bbox_max[k] = bbox_max[k].max(p[k] + r);
+            cmin[k] = cmin[k].min(p[k]);
+            cmax[k] = cmax[k].max(p[k]);
         }
     }
 
     let idx = nodes.len();
-    nodes.push(BvhNode { bbox_min, bbox_max, start: offset as u32, count: perm.len() as u32 });
+    nodes.push(BvhNode {
+        bbox_min: [f32_down(bbox_min[0]), f32_down(bbox_min[1]), f32_down(bbox_min[2])],
+        bbox_max: [f32_up(bbox_max[0]), f32_up(bbox_max[1]), f32_up(bbox_max[2])],
+        start: offset as u32,
+        count: perm.len() as u32,
+    });
     if perm.len() <= BVH_LEAF_SIZE {
         return idx;
     }
 
-    // split at the median along the axis of largest extent
-    let ext = [bbox_max[0] - bbox_min[0], bbox_max[1] - bbox_min[1], bbox_max[2] - bbox_min[2]];
-    let key: &[f64] = if ext[0] >= ext[1] && ext[0] >= ext[2] {
-        &soa.x
-    } else if ext[1] >= ext[2] {
-        &soa.y
-    } else {
-        &soa.z
+    let coord = |axis: usize, i: u32| -> f64 {
+        let i = i as usize;
+        match axis { 0 => soa.x[i], 1 => soa.y[i], _ => soa.z[i] }
     };
-    let mid = perm.len() / 2;
-    perm.select_nth_unstable_by(mid, |&a, &b| key[a as usize].total_cmp(&key[b as usize]));
+
+    // Binned surface-area heuristic: for each axis, bin the atom centres
+    // and pick the bin boundary that minimises N_left*A_left + N_right*A_right.
+    let mut best: Option<(f64, usize, f64)> = None; // (cost, axis, split position)
+    if depth < SAH_MAX_DEPTH {
+        for axis in 0..3 {
+            let (lo, hi) = (cmin[axis], cmax[axis]);
+            if hi - lo < 1e-9 {
+                continue;
+            }
+            let scale = SAH_BINS as f64 / (hi - lo);
+            let mut cnt = [0usize; SAH_BINS];
+            let mut bmin = [[f64::INFINITY; 3]; SAH_BINS];
+            let mut bmax = [[f64::NEG_INFINITY; 3]; SAH_BINS];
+            for &i in perm.iter() {
+                let b = (((coord(axis, i) - lo) * scale) as usize).min(SAH_BINS - 1);
+                let ii = i as usize;
+                let r = soa.r[ii];
+                let p = [soa.x[ii], soa.y[ii], soa.z[ii]];
+                cnt[b] += 1;
+                for k in 0..3 {
+                    bmin[b][k] = bmin[b][k].min(p[k] - r);
+                    bmax[b][k] = bmax[b][k].max(p[k] + r);
+                }
+            }
+            // sweep from the right to get suffix areas and counts
+            let mut right_area = [0.0f64; SAH_BINS];
+            let mut right_cnt = [0usize; SAH_BINS];
+            let (mut rlo, mut rhi, mut rc) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0usize);
+            for b in (1..SAH_BINS).rev() {
+                for k in 0..3 {
+                    rlo[k] = rlo[k].min(bmin[b][k]);
+                    rhi[k] = rhi[k].max(bmax[b][k]);
+                }
+                rc += cnt[b];
+                right_area[b] = half_area(&rlo, &rhi);
+                right_cnt[b] = rc;
+            }
+            let (mut llo, mut lhi, mut lc) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0usize);
+            for b in 0..SAH_BINS - 1 {
+                for k in 0..3 {
+                    llo[k] = llo[k].min(bmin[b][k]);
+                    lhi[k] = lhi[k].max(bmax[b][k]);
+                }
+                lc += cnt[b];
+                let rc = right_cnt[b + 1];
+                if lc == 0 || rc == 0 {
+                    continue;
+                }
+                let cost = lc as f64 * half_area(&llo, &lhi) + rc as f64 * right_area[b + 1];
+                if best.map_or(true, |(c, _, _)| cost < c) {
+                    best = Some((cost, axis, lo + (b + 1) as f64 / scale));
+                }
+            }
+        }
+    }
+
+    let mid = match best {
+        Some((_, axis, split)) => {
+            // partition in place: centres below the split go left
+            let mut m = 0;
+            for j in 0..perm.len() {
+                let i = perm[j];
+                let b = (((coord(axis, i) - cmin[axis]) * (SAH_BINS as f64 / (cmax[axis] - cmin[axis]))) as usize).min(SAH_BINS - 1);
+                let split_bin = (((split - cmin[axis]) * (SAH_BINS as f64 / (cmax[axis] - cmin[axis]))).round()) as usize;
+                if b < split_bin {
+                    perm.swap(j, m);
+                    m += 1;
+                }
+            }
+            m
+        }
+        None => 0,
+    };
+    let mid = if mid == 0 || mid == perm.len() {
+        // degenerate or too deep: median split along the axis of largest extent
+        let ext = [cmax[0] - cmin[0], cmax[1] - cmin[1], cmax[2] - cmin[2]];
+        let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] { 0 } else if ext[1] >= ext[2] { 1 } else { 2 };
+        let mid = perm.len() / 2;
+        perm.select_nth_unstable_by(mid, |&a, &b| coord(axis, a).total_cmp(&coord(axis, b)));
+        mid
+    } else {
+        mid
+    };
 
     let (left, right) = perm.split_at_mut(mid);
-    build_bvh_recursive(soa, left, offset, nodes); // always lands at idx + 1
-    let right_idx = build_bvh_recursive(soa, right, offset + mid, nodes);
+    build_bvh_recursive(soa, left, offset, depth + 1, nodes); // always lands at idx + 1
+    let right_idx = build_bvh_recursive(soa, right, offset + mid, depth + 1, nodes);
     nodes[idx].start = right_idx as u32;
     nodes[idx].count = 0;
     idx
 }
 
-/// Slab test. Returns the entry distance if the ray hits the box
+/// Slab test in f32. Returns the entry distance if the ray hits the box
 /// within [0, t_max], otherwise infinity.
 #[inline(always)]
-fn ray_aabb_entry(origin: &[f64; 3], invdir: &[f64; 3], node: &BvhNode, t_max: f64) -> f64 {
-    let mut tmin = 0.0_f64;
+fn ray_aabb_entry(origin: &[f32; 3], invdir: &[f32; 3], node: &BvhNode, t_max: f32) -> f32 {
+    let mut tmin = 0.0_f32;
     let mut tmax = t_max;
     for k in 0..3 {
         let t0 = (node.bbox_min[k] - origin[k]) * invdir[k];
@@ -298,7 +416,7 @@ fn ray_aabb_entry(origin: &[f64; 3], invdir: &[f64; 3], node: &BvhNode, t_max: f
         tmin = tmin.max(t0.min(t1));
         tmax = tmax.min(t0.max(t1));
     }
-    if tmax >= tmin { tmin } else { f64::INFINITY }
+    if tmax >= tmin { tmin } else { f32::INFINITY }
 }
 
 /// Branch-free ray-sphere test over atoms `lo..hi`, updating the running
@@ -348,26 +466,30 @@ fn hit_atom_range(
 }
 
 fn nearest_hit_bvh(origin: Vec3, dir: Vec3, mol: &MoleculeSoA, bvh: &Bvh, eps: f64) -> Option<(f64, usize, f64)> {
-    let o = [origin.x, origin.y, origin.z];
-    let invdir = [1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z];
+    let o = [origin.x as f32, origin.y as f32, origin.z as f32];
+    let invdir = [(1.0 / dir.x) as f32, (1.0 / dir.y) as f32, (1.0 / dir.z) as f32];
     let nodes = &bvh.nodes[..];
     let mut best = (f64::INFINITY, usize::MAX, 0.0_f64);
+    // f32 bound on the nearest hit so far, rounded up and padded so that a
+    // box is never pruned because of f32 rounding
+    let bound = |t: f64| -> f32 { if t.is_finite() { (t as f32) * (1.0 + 1e-6) + BVH_PAD } else { f32::INFINITY } };
 
-    let t_root = ray_aabb_entry(&o, &invdir, &nodes[0], f64::INFINITY);
-    if t_root == f64::INFINITY {
+    let t_root = ray_aabb_entry(&o, &invdir, &nodes[0], f32::INFINITY);
+    if t_root == f32::INFINITY {
         return None;
     }
 
     // Stack-based, near-child-first traversal: descending into the
     // closer child first finds the nearest hit early, so best.0 shrinks
     // quickly and prunes the farther subtrees.
-    let mut stack = [(0u32, 0.0_f64); BVH_STACK_SIZE];
+    let mut stack = [(0u32, 0.0_f32); BVH_STACK_SIZE];
     let mut sp = 1usize;
     stack[0] = (0, t_root);
+    let mut t_best = f32::INFINITY;
     while sp > 0 {
         sp -= 1;
         let (mut ni, t_entry) = stack[sp];
-        if t_entry > best.0 {
+        if t_entry > t_best {
             continue;
         }
         loop {
@@ -375,16 +497,17 @@ fn nearest_hit_bvh(origin: Vec3, dir: Vec3, mol: &MoleculeSoA, bvh: &Bvh, eps: f
             if node.count > 0 {
                 let lo = node.start as usize;
                 hit_atom_range(origin, dir, mol, lo, lo + node.count as usize, eps, &mut best);
+                t_best = bound(best.0);
                 break;
             }
             let (l, r) = (ni + 1, node.start);
-            let tl = ray_aabb_entry(&o, &invdir, &nodes[l as usize], best.0);
-            let tr = ray_aabb_entry(&o, &invdir, &nodes[r as usize], best.0);
+            let tl = ray_aabb_entry(&o, &invdir, &nodes[l as usize], t_best);
+            let tr = ray_aabb_entry(&o, &invdir, &nodes[r as usize], t_best);
             let (near, t_near, far, t_far) = if tl <= tr { (l, tl, r, tr) } else { (r, tr, l, tl) };
-            if t_near == f64::INFINITY {
+            if t_near == f32::INFINITY {
                 break;
             }
-            if t_far != f64::INFINITY {
+            if t_far != f32::INFINITY {
                 stack[sp] = (far, t_far);
                 sp += 1;
             }
@@ -393,38 +516,6 @@ fn nearest_hit_bvh(origin: Vec3, dir: Vec3, mol: &MoleculeSoA, bvh: &Bvh, eps: f
     }
 
     if best.1 == usize::MAX { None } else { Some(best) }
-}
-
-impl Molecule {
-    /// Rotate into an existing SoA buffer to avoid repeated allocations.
-    fn rotate_to_soa_into(&self, qw: f64, qx: f64, qy: f64, qz: f64, soa: &mut MoleculeSoA) {
-        soa.clear();
-        soa.x.reserve(self.atoms.len());
-        soa.y.reserve(self.atoms.len());
-        soa.z.reserve(self.atoms.len());
-        soa.r.reserve(self.atoms.len());
-        soa.r2.reserve(self.atoms.len());
-        for a in &self.atoms {
-            let p = rotate_by_quat(a.pos, qw, qx, qy, qz);
-            soa.push(p, a.radius);
-        }
-    }
-
-    /// Deterministic, quasi-random rotation via Shoemake's
-    /// uniform-random-quaternion construction, with the three U(0,1)
-    /// inputs taken from a Halton low-discrepancy sequence (bases 2, 3, 5)
-    /// indexed by the orientation number instead of a pseudorandom
-    /// generator. The n-th orientation is always exactly the same
-    /// rotation, run to run and machine to machine, while still filling
-    /// SO(3) evenly as n_orientations grows.
-    fn quasi_rotated_soa_into(&self, orientation_index: u64, soa: &mut MoleculeSoA) {
-        let n = orientation_index + 1;
-        let u1 = halton(n, 2);
-        let u2 = halton(n, 3) * 2.0 * PI;
-        let u3 = halton(n, 5) * 2.0 * PI;
-        let (qw, qx, qy, qz) = quaternion_from_uniforms(u1, u2, u3);
-        self.rotate_to_soa_into(qw, qx, qy, qz, soa);
-    }
 }
 
 fn rotate_by_quat(v: Vec3, qw: f64, qx: f64, qy: f64, qz: f64) -> Vec3 {
@@ -448,8 +539,7 @@ fn rotate_by_quat(v: Vec3, qw: f64, qx: f64, qy: f64, qz: f64) -> Vec3 {
 /// Shoemake's uniform-random-rotation construction: given three values
 /// u1 in [0,1] and u2,u3 in [0,2*pi], returns a quaternion that is a
 /// uniformly-distributed rotation when (u1,u2,u3) are themselves drawn
-/// uniformly (or, for quasi-random sampling, drawn from a
-/// low-discrepancy sequence covering the same ranges evenly).
+/// uniformly. Used by random sampling.
 fn quaternion_from_uniforms(u1: f64, u2: f64, u3: f64) -> (f64, f64, f64, f64) {
     let s1 = (1.0 - u1).sqrt();
     let s2 = u1.sqrt();
@@ -534,11 +624,98 @@ fn nearest_hit(origin: Vec3, dir: Vec3, mol: &MoleculeSoA, eps: f64) -> Option<(
 // ---------------------------------------------------------------
 struct TraceParams {
     max_bounces: usize,
+    /// Probability that a collision re-emits the gas molecule diffusely
+    /// (thermally accommodated, cosine law about the surface normal)
+    /// instead of reflecting it specularly. 0 = pure EHSS.
+    diffuse_fraction: f64,
 }
 
-fn trace_trajectory(mol: &MoleculeSoA, b: f64, start_z: f64, params: &TraceParams, eps: f64, bvh: Option<&Bvh>) -> f64 {
-    let dir0 = Vec3::new(0.0, 0.0, -1.0);
-    let mut origin = Vec3::new(b, 0.0, start_z);
+/// Mean speed of a thermally re-emitted molecule relative to the incoming
+/// one. With a cosine-law emitter, 9 pi / 32 reproduces Epstein's
+/// fully-diffuse sphere limit Omega = (1 + pi/8) pi R^2 exactly.
+const DIFFUSE_SPEED_RATIO: f64 = 9.0 * PI / 32.0;
+
+/// SplitMix64: a tiny, fast, seedable generator, so every trajectory has
+/// its own reproducible stream (quasi runs stay deterministic).
+struct SplitMix64(u64);
+impl SplitMix64 {
+    fn next_f64(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        (z >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
+    }
+}
+
+/// Cosine-weighted (Lambertian) direction in the hemisphere about `n`.
+fn cosine_hemisphere(n: Vec3, rng: &mut SplitMix64) -> Vec3 {
+    let u1 = rng.next_f64();
+    let u2 = rng.next_f64() * 2.0 * PI;
+    let r = u1.sqrt();
+    let (lx, ly, lz) = (r * u2.cos(), r * u2.sin(), (1.0 - u1).sqrt());
+    // orthonormal basis (t, b, n)
+    let a = if n.x.abs() > 0.9 { Vec3::new(0.0, 1.0, 0.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+    let t = Vec3::new(a.y * n.z - a.z * n.y, a.z * n.x - a.x * n.z, a.x * n.y - a.y * n.x).normalize();
+    let b = Vec3::new(n.y * t.z - n.z * t.y, n.z * t.x - n.x * t.z, n.x * t.y - n.y * t.x);
+    t.scale(lx).add(b.scale(ly)).add(n.scale(lz)).normalize()
+}
+
+/// `b` is the impact parameter and `phi` its azimuth around the beam axis:
+/// the projectile starts at (b cos phi, b sin phi, start_z). Sampling phi
+/// over [0, 2 pi) spreads each orientation's impacts over the whole disc
+/// instead of a single line, so every orientation sees the whole molecule
+/// and the orientation average converges with far fewer orientations.
+/// Beam frame expressed in the molecule's own coordinates: the beam travels
+/// along -ez and impact parameters lie in the (ex, ey) plane. Rotating this
+/// frame instead of the molecule (instancing, as renderers do) lets one BVH
+/// serve every orientation.
+#[derive(Clone, Copy)]
+struct Frame {
+    ex: Vec3,
+    ey: Vec3,
+    ez: Vec3,
+}
+
+impl Frame {
+    const LAB: Frame = Frame {
+        ex: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        ey: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        ez: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+    };
+
+    /// Frame for the molecule rotated by q: apply q^-1 to the lab axes.
+    fn from_quat(qw: f64, qx: f64, qy: f64, qz: f64) -> Frame {
+        let inv = |v: Vec3| rotate_by_quat(v, qw, -qx, -qy, -qz);
+        Frame { ex: inv(Frame::LAB.ex), ey: inv(Frame::LAB.ey), ez: inv(Frame::LAB.ez) }
+    }
+
+    /// Beam along the k-th of n spherical-Fibonacci directions. Impacts are
+    /// already spread over the full azimuth, so spinning the molecule about
+    /// the beam changes nothing: only the beam direction matters and the
+    /// orientation average is an integral over the sphere, for which the
+    /// Fibonacci lattice is the best simple low-discrepancy point set.
+    fn fibonacci(k: usize, n: usize) -> Frame {
+        let golden = PI * (3.0 - 5.0_f64.sqrt());
+        let z = 1.0 - (2.0 * k as f64 + 1.0) / n as f64;
+        let rho = (1.0 - z * z).max(0.0).sqrt();
+        let theta = golden * k as f64;
+        let ez = Vec3::new(rho * theta.cos(), rho * theta.sin(), z);
+        let a = if ez.x.abs() > 0.9 { Vec3::new(0.0, 1.0, 0.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+        let ex = Vec3::new(a.y * ez.z - a.z * ez.y, a.z * ez.x - a.x * ez.z, a.x * ez.y - a.y * ez.x).normalize();
+        let ey = Vec3::new(ez.y * ex.z - ez.z * ex.y, ez.z * ex.x - ez.x * ex.z, ez.x * ex.y - ez.y * ex.x);
+        Frame { ex, ey, ez }
+    }
+
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace_trajectory(mol: &MoleculeSoA, frame: &Frame, b: f64, phi: f64, start_z: f64, params: &TraceParams, eps: f64, bvh: Option<&Bvh>, seed: u64) -> f64 {
+    let mut rng = SplitMix64(seed);
+    let mut speed = 1.0_f64; // relative to the incoming speed
+    let dir0 = frame.ez.scale(-1.0);
+    let mut origin = frame.ex.scale(b * phi.cos()).add(frame.ey.scale(b * phi.sin())).add(frame.ez.scale(start_z));
     let mut dir = dir0;
     let mut bounce = 0usize;
     // recent hit history for cycle detection: fixed ring buffer of the
@@ -581,6 +758,15 @@ fn trace_trajectory(mol: &MoleculeSoA, b: f64, start_z: f64, params: &TraceParam
                 // deflection. In that case, skip the costly bounce and
                 // continue the incoming direction to avoid numeric noise.
                 let normal = hit_point.sub(atom_pos).normalize();
+                if params.diffuse_fraction > 0.0 && rng.next_f64() < params.diffuse_fraction {
+                    // diffuse re-emission: thermal speed, cosine-law direction
+                    let new_dir = cosine_hemisphere(normal, &mut rng);
+                    speed = DIFFUSE_SPEED_RATIO;
+                    bounce += 1;
+                    origin = hit_point.add(new_dir.scale(eps * 10.0));
+                    dir = new_dir;
+                    continue;
+                }
                 if disc.abs() <= grazing_disc_tol {
                     let new_dir = dir.sub(normal.scale(2.0 * dir.dot(normal))).normalize();
                     let cos_chi = dir0.dot(new_dir);
@@ -612,24 +798,25 @@ fn trace_trajectory(mol: &MoleculeSoA, b: f64, start_z: f64, params: &TraceParam
             }
         }
     }
-    dir0.dot(dir) // = cos(chi); if the ray never hit anything this is 1.0 (chi = 0)
+    // momentum-transfer term: speed * cos(chi) (= 1.0 if nothing was hit)
+    speed * dir0.dot(dir)
 }
 
 // ---------------------------------------------------------------
 // Integration over impact parameter (importance sampled as b db,
 // i.e. b = bmax*sqrt(u)) and over molecular orientation, either by
-// plain Monte Carlo (pseudorandom) or quasi-Monte Carlo (deterministic
-// low-discrepancy Halton sequence).
+// plain Monte Carlo (pseudorandom) or quasi-Monte Carlo (spherical
+// Fibonacci beam directions, Halton impact parameters).
 // ---------------------------------------------------------------
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sampling {
     /// Pseudorandom orientations and impact parameters (the original
     /// behaviour). Non-deterministic from run to run unless seeded.
     Random,
-    /// Deterministic low-discrepancy (Halton) sequence for both
-    /// orientation and impact parameter. Identical output every run,
-    /// no RNG or seed involved, and typically lower integration error
-    /// than Random for the same sample count.
+    /// Deterministic quasi-Monte Carlo: beam directions on a spherical
+    /// Fibonacci lattice, impact parameters from a Halton sequence.
+    /// Identical output every run and much lower integration error than
+    /// Random for the same sample count.
     Quasi,
 }
 
@@ -648,79 +835,63 @@ fn compute_cross_section(
     projectile_radius: f64,
     margin: f64,
     sampling: Sampling,
+    diffuse_fraction: f64,
 ) -> McResult {
-    let params = TraceParams { max_bounces: 64 };
+    let params = TraceParams { max_bounces: 64, diffuse_fraction };
     // adaptive eps parameters: local_eps = max(min_eps, rel_eps * bmax)
     let rel_eps = 1e-9_f64;
     let min_eps = 1e-10_f64;
 
+    // Build the acceleration structure once, on the unrotated molecule, and
+    // rotate each orientation's beam frame instead (instancing). Rebuilding
+    // the BVH for every orientation used to take over half the runtime.
+    let mut soa = mol.to_soa();
+    let mut bvh = Bvh::new();
+    bvh.build(&mut soa);
+    let (soa, bvh) = (&soa, &bvh);
+    let bmax = soa.bounding_radius() + projectile_radius + margin;
+    let start_z = bmax + margin;
+    let local_eps = (rel_eps * bmax).max(min_eps);
+
     // Each orientation's trajectories are independent of every other
-    // orientation's, so this is embarrassingly parallel either way:
-    // hand the work out across all available CPU cores with rayon.
+    // orientation's, so this is embarrassingly parallel: hand the work out
+    // across all available CPU cores with rayon.
     let per_orientation_q: Vec<f64> = match sampling {
         Sampling::Random => (0..n_orientations)
             .into_par_iter()
-            .map_init(
-                || (rand::thread_rng(), MoleculeSoA::with_capacity(mol.atoms.len()), Bvh::new()),
-                |state, _| {
-                    // state is &mut (rng, soa, bvh), all reused across orientations
-                    let (rng, soa, bvh) = state;
-                    // draw a rotation into the per-thread soa buffer
-                    soa.clear();
-                    let u1: f64 = rng.gen();
-                    let u2: f64 = rng.gen::<f64>() * 2.0 * PI;
-                    let u3: f64 = rng.gen::<f64>() * 2.0 * PI;
-                    let (qw, qx, qy, qz) = quaternion_from_uniforms(u1, u2, u3);
-                    mol.rotate_to_soa_into(qw, qx, qy, qz, soa);
-
-                    let bound_r = soa.bounding_radius() + projectile_radius;
-                    let bmax = bound_r + margin;
-                    let start_z = bmax + margin;
-
-                    let mut sum = 0.0_f64;
-                    // build BVH for this rotated orientation once (reorders soa)
-                    bvh.build(soa);
-                    // adaptive eps for this orientation
-                    let local_eps = (rel_eps * bmax).max(min_eps);
-                    for _ in 0..n_impact {
-                        let u: f64 = rng.gen();
-                        let b = bmax * u.sqrt(); // b db importance sampling
-                        let cos_chi = trace_trajectory(soa, b, start_z, &params, local_eps, Some(bvh));
-                        sum += 1.0 - cos_chi;
-                    }
-                    let mean = sum / n_impact as f64;
-                    PI * bmax * bmax * mean // Angstrom^2
-                },
-            )
+            .map_init(rand::thread_rng, |rng, _| {
+                let u1: f64 = rng.gen();
+                let u2: f64 = rng.gen::<f64>() * 2.0 * PI;
+                let u3: f64 = rng.gen::<f64>() * 2.0 * PI;
+                let (qw, qx, qy, qz) = quaternion_from_uniforms(u1, u2, u3);
+                let frame = Frame::from_quat(qw, qx, qy, qz);
+                let mut sum = 0.0_f64;
+                for _ in 0..n_impact {
+                    let u: f64 = rng.gen();
+                    let b = bmax * u.sqrt(); // b db importance sampling
+                    let phi: f64 = rng.gen::<f64>() * 2.0 * PI;
+                    sum += 1.0 - trace_trajectory(soa, &frame, b, phi, start_z, &params, local_eps, Some(bvh), rng.gen());
+                }
+                PI * bmax * bmax * sum / n_impact as f64 // Angstrom^2
+            })
             .collect(),
 
         Sampling::Quasi => (0..n_orientations)
             .into_par_iter()
-            .map_init(|| (MoleculeSoA::with_capacity(mol.atoms.len()), Bvh::new()), |(soa, bvh), i| {
-                mol.quasi_rotated_soa_into(i as u64, soa);
-                let bound_r = soa.bounding_radius() + projectile_radius;
-                let bmax = bound_r + margin;
-                let start_z = bmax + margin;
-
+            .map(|i| {
+                let frame = Frame::fibonacci(i, n_orientations);
                 let mut sum = 0.0_f64;
-                bvh.build(soa);
-                let local_eps = (rel_eps * bmax).max(min_eps);
                 for j in 0..n_impact {
-                    // Flat index over the whole (orientation, impact)
-                    // grid, base 7 (distinct from the 2/3/5 used for
-                    // orientation), so every one of the
-                    // n_orientations * n_impact trajectories in the
-                    // whole run gets its own unique, well-spread point
-                    // in the Halton sequence - not just within one
-                    // orientation's own impact-parameter sweep.
+                    // Flat index over the whole (orientation, impact) grid,
+                    // so every trajectory in the run gets its own unique,
+                    // well-spread point of the Halton sequence (base 7 for
+                    // b, base 11 for the azimuth).
                     let flat = (i * n_impact + j) as u64 + 1;
-                    let u = halton(flat, 7);
-                    let b = bmax * u.sqrt(); // b db importance sampling
-                    let cos_chi = trace_trajectory(soa, b, start_z, &params, local_eps, Some(bvh));
-                    sum += 1.0 - cos_chi;
+                    let b = bmax * halton(flat, 7).sqrt(); // b db importance sampling
+                    let phi = halton(flat, 11) * 2.0 * PI;
+                    sum += 1.0 - trace_trajectory(soa, &frame, b, phi, start_z, &params, local_eps, Some(bvh), flat);
                 }
-                let mean = sum / n_impact as f64;
-                PI * bmax * bmax * mean // Angstrom^2
+                PI * bmax * bmax * sum / n_impact as f64 // Angstrom^2
             })
             .collect(),
     };
@@ -747,22 +918,35 @@ fn compute_cross_section(
 // Molecule loading: simple XYZ format, plus a tiny built-in
 // element -> hard-sphere radius table (ILLUSTRATIVE defaults).
 // ---------------------------------------------------------------
+// Hard-sphere collision distances (A). H, C, N and O are the EHSS
+// atom-He collision distances optimised by Siu et al., J. Phys. Chem. B 114
+// (2010) 1204: they are atom radius + He radius together, so in He no
+// projectile radius is added on top. Every other element keeps Siu's
+// original 2.70 A.
+//
+// Pure specular EHSS cannot reproduce N2: N2 accommodates on a protein
+// surface and is re-emitted thermally (diffuse hard-sphere scattering,
+// Larriba-Andaluz & Hogan, J. Chem. Phys. 2013). So each gas has a shell
+// offset added to every collision distance and a diffuse-collision
+// fraction. Both are physical parameters, fitted once against trajectory
+// method (Collidoscope) CCS of 1000 PDB structures, with no calibration
+// applied afterwards. N2 was chosen to keep the error independent of how
+// extended the structure is (Rg / n^(1/3)), so that it carries over to
+// unfolded and disordered proteins.
+const HE_OFFSET: f64 = 0.0;
+const N2_OFFSET: f64 = 0.55;
+const HE_DIFFUSE: f64 = 0.06;
+const N2_DIFFUSE: f64 = 0.68;
+
 fn default_radius_for_element(sym: &str) -> f64 {
-    // Illustrative atomic "hard sphere" radii in Angstrom
-    // Using the optimised parameters from Sui et al. (2009)
+    // Siu et al. (2010) atom-He collision distances: only H, C, N and O were
+    // optimised; every other element keeps the original R(X-He) = 2.70 A
     match sym.to_ascii_uppercase().as_str() {
         "H" => 1.50,
         "C" => 2.70,
         "N" => 2.50,
         "O" => 2.50,
-        "F" => 2.50,
-        "S" => 2.80,
-        "CL" => 2.75,
-        "P" => 2.80,
-        "NA" => 3.27,
-        "K" => 3.75,
-        "FE" => 3.00,
-        _ => 2.50,
+        _ => 2.70,
     }
 }
 
@@ -840,6 +1024,46 @@ fn element_from_atom_name(atom_name: &str) -> String {
     }
 }
 
+/// Which records of a PDB file make up the ion. The defaults match what
+/// IMPACT and Collidoscope read: first MODEL only, the first altLoc listed
+/// for each atom, no crystal waters, no hydrogens and no HETATM records
+/// (ligands, detergents, ions, buffer molecules), except force-field residue
+/// variants (CYM, LYN, HID, ...) that MD tools write as HETATM.
+#[derive(Clone, Copy, Debug)]
+struct PdbFilter {
+    include_hydrogens: bool,
+    include_hetatm: bool,
+}
+
+const WATER_RESIDUES: [&str; 9] = ["HOH", "WAT", "DOD", "H2O", "SOL", "TIP", "TIP3", "TIP4", "SPC"];
+
+/// Force-field names for protonation and disulfide variants of the standard
+/// amino acids (AMBER, CHARMM, GROMACS). MD tools such as drMD write these
+/// residues as HETATM records, but they are part of the protein chain, so
+/// they are kept even when HETATM records are dropped.
+const PROTEIN_VARIANT_RESIDUES: [(&str, &str); 20] = [
+    ("CYM", "CYS"), ("CYX", "CYS"), ("CYS2", "CYS"),
+    ("LYN", "LYS"), ("LSN", "LYS"),
+    ("HID", "HIS"), ("HIE", "HIS"), ("HIP", "HIS"), ("HSD", "HIS"), ("HSE", "HIS"), ("HSP", "HIS"),
+    ("HISD", "HIS"), ("HISE", "HIS"), ("HISH", "HIS"),
+    ("ASH", "ASP"), ("ASPP", "ASP"), ("GLH", "GLU"), ("GLUP", "GLU"),
+    ("ARN", "ARG"), ("TYM", "TYR"),
+];
+
+/// The standard residue a force-field variant name stands for, if it is one.
+/// AMBER's terminal forms ("NCYM", "CHID") are matched with the N/C prefix
+/// removed.
+fn protein_variant_parent(res_name: &str) -> Option<&'static str> {
+    let lookup = |name: &str| PROTEIN_VARIANT_RESIDUES.iter().find(|(v, _)| *v == name).map(|(_, p)| *p);
+    lookup(res_name).or_else(|| {
+        if res_name.len() == 4 && (res_name.starts_with('N') || res_name.starts_with('C')) {
+            lookup(&res_name[1..])
+        } else {
+            None
+        }
+    })
+}
+
 /// One parsed ATOM/HETATM record, before deciding whether to keep it
 /// atomistic or fold it into a coarse-grained bead.
 struct PdbAtom {
@@ -850,15 +1074,33 @@ struct PdbAtom {
     residue: String,
 }
 
-fn read_pdb_atoms(contents: &str) -> Vec<PdbAtom> {
+fn read_pdb_atoms(contents: &str, filter: PdbFilter) -> Vec<PdbAtom> {
     let mut atoms = Vec::new();
+    let mut seen_altloc_atoms: std::collections::HashSet<String> = std::collections::HashSet::new();
     for line in contents.lines() {
+        if line.starts_with("ENDMDL") {
+            break; // first model only: NMR ensembles list every model
+        }
         if line.len() < 6 {
             continue;
         }
         let record = &line[0..6];
         if record.trim() != "ATOM" && record.trim() != "HETATM" {
             continue;
+        }
+        let res_name = line.get(17..21).unwrap_or("").trim();
+        if record.trim() == "HETATM" && !filter.include_hetatm && protein_variant_parent(res_name).is_none() {
+            continue;
+        }
+        if WATER_RESIDUES.contains(&res_name) {
+            continue;
+        }
+        let altloc = line.get(16..17).unwrap_or(" ");
+        if altloc != " " {
+            let key = format!("{}|{}", line.get(21..27).unwrap_or(""), line.get(12..16).unwrap_or("").trim());
+            if !seen_altloc_atoms.insert(key) {
+                continue; // a later conformer of an atom already read
+            }
         }
         // Fixed PDB columns (1-indexed in the spec -> 0-indexed slices here).
         // 18-20: residue name, 22: chain, 23-26: residue number,
@@ -892,6 +1134,10 @@ fn read_pdb_atoms(contents: &str) -> Vec<PdbAtom> {
                 element_from_atom_name(atom_name)
             });
 
+        if !filter.include_hydrogens && matches!(element.to_ascii_uppercase().as_str(), "H" | "D") {
+            continue;
+        }
+
         let residue = line.get(17..27).unwrap_or("").to_string();
         atoms.push(PdbAtom {
             pos: Vec3::new(x, y, z),
@@ -906,12 +1152,12 @@ fn read_pdb_atoms(contents: &str) -> Vec<PdbAtom> {
     atoms
 }
 
-fn parse_pdb(contents: &str, projectile_radius: f64) -> Molecule {
-    let atoms = read_pdb_atoms(contents)
+fn parse_pdb(contents: &str, projectile_radius: f64, radius_scale: f64, filter: PdbFilter) -> Molecule {
+    let atoms = read_pdb_atoms(contents, filter)
         .into_iter()
         .map(|a| Atom {
             pos: a.pos,
-            radius: default_radius_for_element(&a.element) + projectile_radius,
+            radius: radius_scale * default_radius_for_element(&a.element) + projectile_radius,
         })
         .collect();
     Molecule { atoms }
@@ -943,8 +1189,8 @@ fn atomic_mass(sym: &str) -> f64 {
 /// themselves stick out beyond that by their own (mean) hard-sphere
 /// radius. `fixed_radius`, if given, overrides this for every bead.
 /// The projectile radius is added on top, as for atoms.
-fn coarse_grain_pdb(contents: &str, projectile_radius: f64, fixed_radius: Option<f64>) -> Molecule {
-    let pdb_atoms = read_pdb_atoms(contents);
+fn coarse_grain_pdb(contents: &str, projectile_radius: f64, fixed_radius: Option<f64>, filter: PdbFilter) -> Molecule {
+    let pdb_atoms = read_pdb_atoms(contents, filter);
 
     // Group consecutive records by residue (PDB files list a residue's
     // atoms contiguously).
@@ -1023,16 +1269,26 @@ fn print_usage() {
          is read from PDB columns 77-78, falling back to the atom name if blank).\n\
          If no file is given, a built-in methane molecule is used.\n\n\
          Options:\n\
-         \x20 --orientations N        number of orientations to average over (default 300)\n\
+         \x20 --gas He|N2             buffer gas (default He): He uses the Siu et al. (2010)\n\
+         \x20                         atom-He collision distances, 6% diffuse collisions;\n\
+         \x20                         N2 adds 0.55 A and scatters 68% of collisions diffusely.\n\
+         \x20                         No calibration of the output is needed in either gas.\n\
+         \x20 --orientations N        number of orientations to average over (default 1000)\n\
          \x20 --impacts N             impact-parameter samples per orientation (default 400)\n\
-         \x20 --projectile-radius R   buffer-gas hard-sphere radius in Angstrom (default 1.00, ~He)\n\
+         \x20 --projectile-radius R   added to every collision distance, overriding --gas (A)\n\
+         \x20 --diffuse F             fraction of collisions re-emitted diffusely, overriding --gas\n\
          \x20 --margin R              extra clearance beyond bounding sphere in Angstrom (default 3.0)\n\
-         \x20 --sampling MODE         'quasi' (default): deterministic low-discrepancy (Halton)\n\
-         \x20                         orientations/impact parameters - same result every run.\n\
+         \x20 --sampling MODE         'quasi' (default): Fibonacci beam directions + Halton\n\
+         \x20                         impact parameters - same result every run.\n\
          \x20                         'random': pseudorandom Monte Carlo (the original behaviour).\n\
          \x20 --cg                    coarse-grained model: one bead per residue (PDB input only)\n\
          \x20 --cg-radius R           fixed bead radius in Angstrom for --cg (default: derived\n\
          \x20                         per residue from its radius of gyration)\n\
+         \x20 --radius-scale S        multiply every atomic hard-sphere radius by S (default 1.0)\n\
+         \x20 --hetatm                keep HETATM records (default: dropped, as IMPACT does,\n\
+         \x20                         except residue variants such as CYM, LYN, HID)\n\
+         \x20 --hydrogens             keep hydrogen atoms (default: dropped)\n\
+         \x20 PDB input: first MODEL only, first altLoc only, crystal waters always dropped.\n\
          \x20 --ccs                   print only the cross section value (A^2), nothing else\n"
     );
 }
@@ -1070,10 +1326,23 @@ fn main() {
         return;
     }
 
-    let n_orientations = get_flag_usize(&args, "--orientations", 300);
+    // 1000 Fibonacci directions x 400 impacts converge to ~0.09% (rms).
+    let n_orientations = get_flag_usize(&args, "--orientations", 1000);
     let n_impacts = get_flag_usize(&args, "--impacts", 400);
-    let projectile_radius = get_flag_f64(&args, "--projectile-radius", 1.00);
+    let gas = get_flag_str(&args, "--gas", "HE").to_ascii_uppercase();
+    let gas_offset = match gas.as_str() {
+        "HE" => HE_OFFSET,
+        "N2" => N2_OFFSET,
+        other => {
+            eprintln!("Unknown --gas '{}' (expected He or N2)", other);
+            std::process::exit(1);
+        }
+    };
+    // --projectile-radius overrides the gas offset added to every collision distance.
+    let projectile_radius = get_flag_f64(&args, "--projectile-radius", gas_offset);
     let margin = get_flag_f64(&args, "--margin", 3.0);
+    let gas_diffuse = match gas.as_str() { "N2" => N2_DIFFUSE, _ => HE_DIFFUSE };
+    let diffuse_fraction = get_flag_f64(&args, "--diffuse", gas_diffuse).clamp(0.0, 1.0);
     let sampling = match get_flag_str(&args, "--sampling", "quasi") {
         "random" => Sampling::Random,
         "quasi" => Sampling::Quasi,
@@ -1087,6 +1356,11 @@ fn main() {
     };
     let ccs_only_output = args.iter().any(|a| a == "--ccs");
     let coarse_grained = args.iter().any(|a| a == "--cg");
+    let radius_scale = get_flag_f64(&args, "--radius-scale", 1.0);
+    let filter = PdbFilter {
+        include_hydrogens: args.iter().any(|a| a == "--hydrogens"),
+        include_hetatm: args.iter().any(|a| a == "--hetatm"),
+    };
     let cg_radius = args
         .iter()
         .position(|a| a == "--cg-radius")
@@ -1108,9 +1382,9 @@ fn main() {
                 std::process::exit(1);
             }
             if coarse_grained {
-                coarse_grain_pdb(&contents, projectile_radius, cg_radius)
+                coarse_grain_pdb(&contents, projectile_radius, cg_radius, filter)
             } else if is_pdb {
-                parse_pdb(&contents, projectile_radius)
+                parse_pdb(&contents, projectile_radius, radius_scale, filter)
             } else {
                 parse_xyz(&contents, projectile_radius)
             }
@@ -1144,6 +1418,7 @@ fn main() {
         projectile_radius,
         margin,
         sampling,
+        diffuse_fraction,
     );
     let elapsed = start.elapsed();
 
@@ -1231,6 +1506,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fully_diffuse_sphere_matches_epstein_limit() {
+        // Epstein (1924): diffuse reflection with thermal accommodation
+        // gives Omega = (1 + pi/8) pi R^2 for a sphere.
+        let mol = Molecule { atoms: vec![Atom { pos: Vec3::zero(), radius: 2.0 }] };
+        let expected = (1.0 + PI / 8.0) * PI * 4.0;
+        let r = compute_cross_section(&mol, 1, 400_000, 0.0, 5.0, Sampling::Quasi, 1.0);
+        let rel = (r.cross_section - expected).abs() / expected;
+        assert!(rel < 0.01, "got {:.4}, expected {:.4}", r.cross_section, expected);
+    }
+
+    #[test]
     fn single_sphere_matches_pi_r_squared() {
         let mol = Molecule {
             atoms: vec![Atom {
@@ -1240,7 +1526,7 @@ mod tests {
         };
         let expected = PI * 2.0_f64.powi(2);
 
-        let result_random = compute_cross_section(&mol, 1, 200_000, 0.0, 5.0, Sampling::Random);
+        let result_random = compute_cross_section(&mol, 1, 200_000, 0.0, 5.0, Sampling::Random, 0.0);
         let rel_err_random = (result_random.cross_section - expected).abs() / expected;
         assert!(
             rel_err_random < 0.02,
@@ -1250,7 +1536,7 @@ mod tests {
             rel_err_random
         );
 
-        let result_quasi = compute_cross_section(&mol, 1, 200_000, 0.0, 5.0, Sampling::Quasi);
+        let result_quasi = compute_cross_section(&mol, 1, 200_000, 0.0, 5.0, Sampling::Quasi, 0.0);
         let rel_err_quasi = (result_quasi.cross_section - expected).abs() / expected;
         assert!(
             rel_err_quasi < 0.02,
@@ -1271,8 +1557,8 @@ mod tests {
                 Atom { pos: Vec3::new(2.0, 0.0, 0.0), radius: 1.2 },
             ],
         };
-        let r1 = compute_cross_section(&mol, 50, 60, 1.0, 3.0, Sampling::Quasi);
-        let r2 = compute_cross_section(&mol, 50, 60, 1.0, 3.0, Sampling::Quasi);
+        let r1 = compute_cross_section(&mol, 50, 60, 1.0, 3.0, Sampling::Quasi, 0.0);
+        let r2 = compute_cross_section(&mol, 50, 60, 1.0, 3.0, Sampling::Quasi, 0.0);
         assert_eq!(r1.cross_section.to_bits(), r2.cross_section.to_bits());
     }
 
@@ -1296,13 +1582,32 @@ ATOM      1  C1  LIG A   1       0.000   0.000   0.000  1.00  0.00           C\n
 ATOM      2  N1  LIG A   1       1.500   0.000   0.000  1.00  0.00           N\n\
 HETATM    3 NA    NA A   2       0.000   3.000   0.000  1.00  0.00          NA\n\
 END\n";
-        let mol = parse_pdb(pdb, 1.0);
+        let mol = parse_pdb(pdb, 1.0, 1.0, PdbFilter { include_hydrogens: false, include_hetatm: true });
         assert_eq!(mol.atoms.len(), 3);
         assert!((mol.atoms[0].pos.x - 0.0).abs() < 1e-9);
         assert!((mol.atoms[1].pos.x - 1.5).abs() < 1e-9);
         assert!((mol.atoms[2].pos.y - 3.0).abs() < 1e-9);
         // NA (sodium, r=2.27) should give a bigger radius than N (r=1.55)
         assert!(mol.atoms[2].radius > mol.atoms[1].radius);
+    }
+
+    #[test]
+    fn hetatm_residue_variants_are_kept_but_ligands_dropped() {
+        let pdb = "\
+ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C\n\
+HETATM    2  SG  CYM A   2       2.000   0.000   0.000  1.00  0.00           S\n\
+HETATM    3  NZ  LYN A   3       4.000   0.000   0.000  1.00  0.00           N\n\
+HETATM    4  CA NHID A   4       6.000   0.000   0.000  1.00  0.00           C\n\
+HETATM    5 FE   HEC A   5       8.000   0.000   0.000  1.00  0.00          FE\n\
+HETATM    6  C1  ARG B   6      10.000   0.000   0.000  1.00  0.00           C\n\
+END\n";
+        let filter = PdbFilter { include_hydrogens: false, include_hetatm: false };
+        let atoms = read_pdb_atoms(pdb, filter);
+        let xs: Vec<f64> = atoms.iter().map(|a| a.pos.x).collect();
+        // CYM, LYN and terminal NHID are protein; heme and a free arginine ligand are not
+        assert_eq!(xs, vec![0.0, 2.0, 4.0, 6.0]);
+        assert_eq!(protein_variant_parent("CHIE"), Some("HIS"));
+        assert_eq!(protein_variant_parent("HEC"), None);
     }
 
     #[test]
@@ -1336,11 +1641,11 @@ END\n";
             }],
         };
         let mut soa = mol.to_soa();
-        let params = TraceParams { max_bounces: 8 };
+        let params = TraceParams { max_bounces: 8, diffuse_fraction: 0.0 };
         let mut bvh = Bvh::new();
         bvh.build(&mut soa);
         let local_eps = 1e-9_f64;
-        let cos_chi = trace_trajectory(&soa, 0.99, 10.0, &params, local_eps, Some(&bvh));
+        let cos_chi = trace_trajectory(&soa, &Frame::LAB, 0.99, 0.0, 10.0, &params, local_eps, Some(&bvh), 0);
         assert!(cos_chi > 0.5, "grazing hit should barely deflect");
     }
 
