@@ -62,7 +62,9 @@ cargo run --release
 ```
 
 ## Citations
-there is no current citation available for RayTracer, this will be updated if I can bothered to write a mid pre-print or somthing. 
+<b>There is no current citation available for RayTracer</b>, this will be updated if there is ever a citable source for RayTracer. 
+Chances are there will probably never be a paper on this given how heavily vibe-coded RayTracer is. 
+There may be a chance that a published conference abstract may exist, but not a given. 
 If you use RayTracer in published work, either cite the github and or cite the following papers I yoinked a twisted:
 
 - Epstein, P. S. (1924). On the resistance experienced by spheres in their motion through gases. *Phys. Rev.* 23, 710–733. doi:10.1103/PhysRev.23.710
