@@ -1,33 +1,48 @@
 # RayTracerEHSS
 A ray tracing algorithm that can calculate the collision cross section in a similar way to the exact hard sphere scattering method.
 
+## <b> AI disclaimer: </b> 
+<b>RayTracer was predominantly vibe coded using various Claude models </b>. This was mostly done because RayTracer was some idea I had on the train and thought it would be cool if it existed (that and I'm a hack and a fraud). However, since it became obvious during testing that RayTracer has legs to be useful, I've set up this repo with the idea maybe someone might want to use it
+
 ## Running RayTracer
 RayTracer can be run using the following command:
 
 ```
-./RayTracer -- (input coordinate file, either .pdb or .xyz) --orientations (default: 300) --impacts (default: 400) --projectile-radius (default 1.0 Å) --sampling (default quasi)
+./RayTracer (input coordinate file, either .pdb or .xyz) --orientations (default: 1000) --impacts (default: 400) --gas (He/N2 default He) --projectile-radius (default: determined by gas) --margin (default 3.0)          --sampling (default: quasi) --cg --cg-radius (default: derived radii) --radius-scale (default: 1.0) --hetatm --hydrogents --ccs
 ```
 #### Inputs
-RayTracer at the moment only accepts .pdb and .xyz files for proteins and small molecules respectively. Currently RayTracer is only parameterised for the standard non-metal atoms (H, C, N, O, F, S, Cl, P) and some metals (Na, K, and Fe)
+RayTracer at the moment only accepts .pdb and .xyz files for proteins and small molecules respectively.
 
-#### Orientations
-Orientations is the number of different orientations the input coordinates have been rotated by and averaged across. Note: the number of orientations will have a major effect on the accuracy of the calculated CCS. 
-Provisionally, I'd recommend using at least 10000 orientations, (especially for big proteins), however more orientations will provide better accuracy and less spread/error.
+#### --0rientations
+Orientations is the number of different orientations the input coordinates have been rotated by and averaged across. 
+Benchmark shows conversion around 1000 orientations.
 
-#### Impacts
-The number of rays (gas probes) used to evaluate the CCS of each orientation. Note: the number of impacts may increase calculation times depending on the number of threads used, more impacts decreases the time used to calculate each trajectory, but will increase the number of trajectories, and will have a net increase in the calculation speeds. Additionally there will be little to no improvements in accuracy with the number of impacts
-Provisionally I'd recommend using between 100-500 impacts per orientation 
+#### --impacts
+How man rays are used to sample CCS per orientation. 
+Benchmark shows conversion around 400 impacts
 
-#### Projectile Radius 
-The gas probe interaction radius that is added to the atomic radius. Most people use the following (don't ask me why) He: 1.00 Å $N_2$: 1.81 Å. Note: I have found better agreement when I used 2.2 Å for nitrogen, but I haven't extensively benchmarked this yet. Additionally RayTracer uses the VdW parameters from Sui et. al (https://doi.org/10.1021/jp910858z) that give good agreement with experimental (provisionally)
+#### --gas (He or N2)
+Changes the atomic radii and the fraction of diffuse collisions.
 
-#### Sampling
+#### --projectile-radius 
+Adds to the collision radii, overriding the gas default (e.g. if you do Neon, you can run CCS in helium but set the radius to 0.54.
+
+#### --sampling
 There are two types of sampling used in RayTracer: "random", and "quasi".
 "random"- uses a Monte Carlo method to generate the trajectories, will be pseudorandom and change across runs. This method of sampling, however, will give errors if needed.
-"quasi"- uses a quasi-Monte Carlo method with the Halton sequence for both orientation and trajectories to have a more deterministic, less random, result. This method of sampling cannot give errors, but will give the spread between orientations.
+"quasi"- uses a Fibonacci sphere to get beam trajectories (default)
+
+#### --cg and --cg-radius
+The --cg flag puts RayTracer into one-bead-per-residue coarse-grain mode, --cg-radius uses a fixed bead radius for all residues.
+
+#### --hetatm and --hydrogens
+Flags to factor in heteroatoms (e.g. sodium ions) and hydrogens in the pdbs
+
+#### --ccs
+This flag only shows the CCS value as the output (useful for scripting loops).
 
 ## Installation
-I have provided the precompiled binary of RayTracer. However for users that want to compile it, you must have rust/cargo installed (I recommend running RayTracer in WSL/Ubuntu). 
+I have provided the precompiled binary of RayTracer. However for users that want to compile it yourself and or FAFO-ing with the script. You must have rust/cargo installed (I recommend running RayTracer in WSL/Ubuntu). 
 #### Binary not working?
 If when you run the command you get a "permission denied" error, run the following command:
 ```
@@ -45,3 +60,14 @@ git clone https://github.com/Matthew-Venables-Student/RayTracerEHSS.git
 cd RayTracer
 cargo run --release
 ```
+
+## Citations
+there is no current citation available for RayTracer, this will be updated if I can bothered to write a mid pre-print or somthing. 
+If you use RayTracer in published work, either cite the github and or cite the following papers I yoinked a twisted:
+
+- Epstein, P. S. (1924). On the resistance experienced by spheres in their motion through gases. *Phys. Rev.* 23, 710–733. doi:10.1103/PhysRev.23.710
+- Li, M., Mulholland, G. W. & Zachariah, M. R. (2014). Understanding the mobility of nonspherical particles in the free molecular regime. *Phys. Rev. E* 89, 022112. doi:10.1103/PhysRevE.89.022112
+- Larriba, C. & Hogan, C. J. (2013). Free molecular collision cross section calculation methods for nanoparticles and complex ions with energy accommodation. *J. Comput. Phys.* 251, 344–363. doi:10.1016/j.jcp.2013.05.038
+- Larriba-Andaluz, C., Fernández-García, J., Ewing, M. A., Hogan, C. J. & Clemmer, D. E. (2015). Gas molecule scattering & ion mobility measurements for organic macro-ions in He versus N₂ environments. *Phys. Chem. Chem. Phys.* 17, 15019–15029. doi:10.1039/C5CP01017A
+- Siu, C.-K., Guo, Y., Saminathan, I. S., Hopkinson, A. C. & Siu, K. W. M. (2010). Optimization of parameters used in algorithms of ion-mobility calculation for conformational analyses. *J. Phys. Chem. B* 114, 1204–1212.
+- Cauchy's surface-area formula: for a simple modern proof see Tsukerman, E. & Veomett, E. (2016), arXiv:1604.05815.
