@@ -65,8 +65,9 @@ cargo run --release
 <b>There is no current citation available for RayTracer</b>, this will be updated if there is ever a citable source for RayTracer. 
 Chances are there will probably never be a paper on this given how heavily vibe-coded RayTracer is. 
 There may be a chance that a published conference abstract may exist, but not a given. 
-If you use RayTracer in published work, either cite the github and or cite the following papers I yoinked a twisted:
+If you use RayTracer in published work, either cite the github and or cite the following papers I yoinked and twisted to make RayTracer:
 
+- A.A. Shvartsburg , M.F. Jarrold (1996). An exact hard-spheres scattering model for the mobilities of polyatomic ions. *Chemical Physics Letters* 261, 86-91. https://doi.org/10.1016/0009-2614(96)00941-4 
 - Epstein, P. S. (1924). On the resistance experienced by spheres in their motion through gases. *Phys. Rev.* 23, 710–733. doi:10.1103/PhysRev.23.710
 - Li, M., Mulholland, G. W. & Zachariah, M. R. (2014). Understanding the mobility of nonspherical particles in the free molecular regime. *Phys. Rev. E* 89, 022112. doi:10.1103/PhysRevE.89.022112
 - Larriba, C. & Hogan, C. J. (2013). Free molecular collision cross section calculation methods for nanoparticles and complex ions with energy accommodation. *J. Comput. Phys.* 251, 344–363. doi:10.1016/j.jcp.2013.05.038
